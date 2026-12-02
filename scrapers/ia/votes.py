@@ -5,8 +5,9 @@ import collections
 import lxml.etree
 
 from openstates.utils import convert_pdf
-from openstates.scrape import Scraper, VoteEvent
+from openstates.scrape import VoteEvent
 from openstates.exceptions import EmptyScrape
+from .utils import IAScraper
 
 # https://www.legis.iowa.gov/legislation/findLegislation/allbills?ga=91
 SITE_IDS = {
@@ -34,7 +35,7 @@ def classify_motion(motion):
     return []
 
 
-class IAVoteScraper(Scraper):
+class IAVoteScraper(IAScraper):
     def scrape(self, chamber=None, session=None):
         event_count = 0
         if chamber:
@@ -179,7 +180,6 @@ class IAVoteScraper(Scraper):
                 motion = motion.group(1)
 
             for word, letter in (("Senate", "S"), ("House", "H"), ("File", "F")):
-
                 if bill_id is None:
                     return
 
@@ -308,7 +308,7 @@ class IAVoteScraper(Scraper):
                 passed = False
                 # This text can appear in a line
                 # "Amendment H–1011 lost. Harris of Appanoose moved that House Resolution 3 be adopted".
-                if not ("lost" in passage_line) and any(
+                if "lost" not in passage_line and any(
                     p in passage_line for p in passage_strings
                 ):
                     passed = True
