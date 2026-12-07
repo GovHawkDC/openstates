@@ -432,7 +432,7 @@ class California(State):
             "name": "2025-2026 Regular Session",
             "start_date": "2024-12-02",
             "end_date": "2026-11-30",
-            "active": True,
+            "active": False,
         },
         {
             "classification": "special",
@@ -441,6 +441,15 @@ class California(State):
             "start_date": "2024-12-02",
             "end_date": "2024-12-02",
             "active": False,
+        },
+        {
+            "_scraped_name": "2027-2028",
+            "classification": "primary",
+            "identifier": "20272028",
+            "name": "2027-2028 Regular Session",
+            "start_date": "2026-12-07",
+            "end_date": "2028-11-30",
+            "active": True,
         },
     ]
     ignored_scraped_sessions = [
