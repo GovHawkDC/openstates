@@ -226,7 +226,6 @@ class Maryland(State):
             "start_date": "2026-08-03",
             "end_date": "2026-08-05",
             "active": True,
-            "extras": {"speaker": "Peña-Melnyk", "senate_president": "Ferguson"},
         },
         {
             "_scraped_name": "2027 Regular Session",
