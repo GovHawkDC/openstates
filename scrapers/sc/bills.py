@@ -1,15 +1,17 @@
-import scrapelib
-
 import datetime
+import time
 import os
 import re
 from collections import defaultdict
 from functools import wraps
 
+from openstates.exceptions import ScrapeError
 from openstates.scrape import Scraper, Bill, VoteEvent
 from openstates.utils import convert_pdf
 import lxml.html
+import requests
 import urllib
+from urllib.parse import parse_qs, urlparse
 
 # Workaround to prevent chunking error (thanks @showerst)
 #
@@ -114,44 +116,9 @@ def action_type(action):
     return None
 
 
-def get_index_url(session, chamber, chamber_letter):
-    """
-    Note: a Web Archive ID should be added during session transitions to ensure
-    functionality of past session scrapes.
-    1. Search chamber-specific `index_url` on https://web.archive.org/
-    2. Select latest snapshot in the session end year that still has bill intros
-    listed for the full session (typically this is the early November snapshot)
-    3. The Web Archive ID is the 14-digit number string in that snapshot's URL
-
-    Example of 2019-2020 House bill index URL:
-    https://web.archive.org/web/20201101155143/https://www.scstatehouse.gov/sessphp/hintros.php
-    """
-    index_url = f"https://www.scstatehouse.gov/sessphp/{chamber_letter}intros.php"
-
-    # Dictionary of ids for URL paths to archived HTML of bill index pages
-    # from the prior two sessions. (Archives needed or index_url leads to current session bills.)
-    web_archive_ids = {
-        "2017-2018-lower": "20181101144929",
-        "2017-2018-upper": "20181101144422",
-        "2019-2020-lower": "20201101155143",
-        "2019-2020-upper": "20201101152857",
-        "2021-2022-lower": "20221110101038",
-        "2021-2022-upper": "20221110101352",
-        "2023-2024-lower": "20241005102943",
-        "2023-2024-upper": "20241012085424",
-        # TODO: Add archive id values for both chambers for outgoing session
-        #  during transition between sessions (Upcoming: Nov or Dec 2026).
-    }
-
-    web_archive_id = web_archive_ids.get(f"{session}-{chamber}", None)
-
-    # Web Archive IDs should only be in collection for past sessions
-    if web_archive_id:
-        # Constructs web-archived page with given ids for past sessions
-        web_arch_prepend = f"https://web.archive.org/web/{web_archive_id}"
-        index_url = f"{web_arch_prepend}/{index_url}"
-
-    return index_url
+# billsearch.php numbers Senate bills from 1 and House bills from 3000 (every
+# session from 2017-2018 to 2025-2026)
+FIRST_BILL_NUMBER = {"upper": 1, "lower": 3000}
 
 
 class SCBillScraper(Scraper):
@@ -239,6 +206,47 @@ class SCBillScraper(Scraper):
                     bill_id = re.sub(" 0*", " ", bill_id)
                     self._subjects[bill_id].add(subject)
 
+    def scrape_vote_report(self, session_code):
+        """
+        Map each bill id to its vote rows, from the session-wide vote report
+        of each chamber, with the cells in the order of a bill's vote history.
+        """
+        url = "https://www.scstatehouse.gov/votehistory.php"
+        rows = defaultdict(list)
+        for chamber_letter in ("H", "S"):
+            try:
+                html = self.post(
+                    url,
+                    data={
+                        "op": "votehistorysearch",
+                        "session": session_code,
+                        "chamber": chamber_letter,
+                        "headerfooter": "1",
+                    },
+                ).text
+            except requests.exceptions.RequestException as e:
+                self.warning(f"vote report {chamber_letter} {session_code} failed: {e}")
+                continue
+            doc = lxml.html.fromstring(html)
+            doc.make_links_absolute(url)
+            for row in doc.xpath("//table/tr"):
+                tds = row.getchildren()
+                bill_link = (
+                    tds[1].xpath("a[contains(@href, 'billsearch')]")
+                    if len(tds) == 13
+                    else None
+                )
+                if not bill_link:
+                    continue
+                bill_id = re.sub(" 0*", " ", bill_link[0].text.strip())
+                # unlike a bill's vote history, the motion follows the bill
+                # summary and the result is wrapped, each in a span
+                motion = tds[2].xpath("span")[-1]
+                result = tds[12].xpath("span")[0]
+                rows[bill_id].append([tds[3], motion, tds[0], *tds[5:12], result])
+        self.info(f"vote report {session_code}: {len(rows)} bills")
+        return rows
+
     def scrape_vote_history(self, bill, vurl):
         """
          Obtain the information on a vote and link it to the related Bill
@@ -246,13 +254,23 @@ class SCBillScraper(Scraper):
         :param vurl: source for the voteEvent information.
         :return: voteEvent object
         """
-        html = self.get(vurl).text
-        doc = lxml.html.fromstring(html)
-        doc.make_links_absolute(vurl)
+        session_code = parse_qs(urlparse(vurl).query)["session"][0]
+        if session_code not in self._vote_reports:
+            self._vote_reports[session_code] = self.scrape_vote_report(session_code)
+        rows = self._vote_reports[session_code].get(bill.identifier)
+        if rows is None:
+            html = self.get(vurl).text
+            doc = lxml.html.fromstring(html)
+            doc.make_links_absolute(vurl)
+            # skip first two rows
+            rows = [row.getchildren() for row in doc.xpath("//table/tr")[2:]]
+            # motion and result are wrapped in a span, as in the vote report
+            for tds in rows:
+                for i in (1, 10):
+                    if len(tds) == 11 and tds[i].xpath("span"):
+                        tds[i] = tds[i].xpath("span")[0]
 
-        # skip first two rows
-        for row in doc.xpath("//table/tr")[2:]:
-            tds = row.getchildren()
+        for tds in rows:
             if len(tds) != 11:
                 self.warning("irregular vote row: %s" % vurl)
                 continue
@@ -368,7 +386,7 @@ class SCBillScraper(Scraper):
                 else:
                     current_vfunc(option=option, voter=name)
 
-    def scrape_details(self, bill_detail_url, session, chamber, bill_id):
+    def scrape_details(self, bill_detail_url, session, chamber, bill_id, bill_div=None):
         """
         Create the Bill and add the information obtained from the provided bill_detail_url.
         and then yield the bill object.
@@ -376,25 +394,27 @@ class SCBillScraper(Scraper):
         :param session:
         :param chamber:
         :param bill_id:
+        :param bill_div: the bill's detail div, if already fetched
         :return:
         """
-        page = self.get(bill_detail_url).text
+        if bill_div is None:
+            page = self.get(bill_detail_url).text
 
-        if "INVALID BILL NUMBER" in page:
-            self.warning("INVALID BILL %s" % bill_detail_url)
-            return
+            if "INVALID BILL NUMBER" in page:
+                self.warning("INVALID BILL %s" % bill_detail_url)
+                return
 
-        doc = lxml.html.fromstring(page)
-        doc.make_links_absolute(bill_detail_url)
+            doc = lxml.html.fromstring(page)
+            doc.make_links_absolute(bill_detail_url)
 
-        bill_divs = doc.xpath('//div[@style="margin:0 0 40px 0;"]')
-        if not bill_divs:
-            # Some bill pages don't render the expected detail container
-            # (page variant, placeholder, or layout change); skip rather
-            # than crashing the whole run on an empty xpath result.
-            self.warning("No bill detail container found for %s" % bill_detail_url)
-            return
-        bill_div = bill_divs[0]
+            bill_divs = doc.xpath('//div[@style="margin:0 0 40px 0;"]')
+            if not bill_divs:
+                # Some bill pages don't render the expected detail container
+                # (page variant, placeholder, or layout change); skip rather
+                # than crashing the whole run on an empty xpath result.
+                self.warning("No bill detail container found for %s" % bill_detail_url)
+                return
+            bill_div = bill_divs[0]
 
         bill_type = bill_div.xpath("span/text()")[0]
 
@@ -439,7 +459,7 @@ class SCBillScraper(Scraper):
             bill.add_subject(subject)
 
         # sponsors
-        for sponsor in doc.xpath('//a[contains(@href, "member.php")]'):
+        for sponsor in bill_div.xpath('.//a[contains(@href, "member.php")]'):
             sp_chamber = _get_sponsor_chamber(sponsor)
             sponsor = sponsor.text.strip()
             bill.add_sponsorship(
@@ -449,7 +469,7 @@ class SCBillScraper(Scraper):
                 entity_type="person",
                 chamber=sp_chamber,
             )
-        for sponsor in doc.xpath('//a[contains(@href, "committee.php")]'):
+        for sponsor in bill_div.xpath('.//a[contains(@href, "committee.php")]'):
             sp_chamber = _get_sponsor_chamber(sponsor)
             sponsor = sponsor.text_content().replace("\xa0", " ").strip()
             bill.add_sponsorship(
@@ -461,7 +481,7 @@ class SCBillScraper(Scraper):
             )
 
         # find versions
-        version_url = doc.xpath('//a[text()="View full text"]/@href')[0]
+        version_url = bill_div.xpath('.//a[text()="View full text"]/@href')[0]
         version_html = self.get(version_url).text
         version_doc = lxml.html.fromstring(version_html)
         version_doc.make_links_absolute(version_url)
@@ -516,13 +536,90 @@ class SCBillScraper(Scraper):
             )
 
         # votes
-        vurl = doc.xpath('//a[text()="View Vote History"]/@href')
+        vurl = bill_div.xpath('.//a[text()="View Vote History"]/@href')
         if vurl:
             vurl = vurl[0]
             yield from self.scrape_vote_history(bill, vurl)
 
         bill.add_source(bill_detail_url)
         yield bill
+
+    def scrape_bill_batch(self, session_code, numbers):
+        """
+        Detail divs for up to 20 bill numbers: billsearch.php takes a
+        comma-separated billnumbers list, but returns only the first 20.
+        :return: dict of bill_id to its detail div, and the numbers that came
+            back neither as a bill nor as "INVALID BILL NUMBER"
+        """
+        url = (
+            "https://www.scstatehouse.gov/billsearch.php?billnumbers=%s"
+            "&session=%s&summary=B" % (",".join(map(str, numbers)), session_code)
+        )
+        divs, missing = {}, list(numbers)
+        # The site sometimes returns no bills for a batch that has them. A batch
+        # past the last bill also comes back empty, with no INVALID markers.
+        for attempt in range(3):
+            if attempt:
+                time.sleep(2)
+            try:
+                page = self.get(url).text
+            except requests.exceptions.RequestException as e:
+                self.warning(f"bill batch {url} failed: {e}")
+                continue
+            doc = lxml.html.fromstring(page)
+            doc.make_links_absolute(url)
+            divs = {}
+            for div in doc.xpath('//div[@style="margin:0 0 40px 0;"]'):
+                match = re.match(r"([HS])\W*0*(\d+)", div.xpath("string(span)"))
+                if match:
+                    divs["%s %s" % match.groups()] = div
+            invalid = re.findall(r"INVALID BILL NUMBER: (\d+)", page)
+            found = {int(bill_id.split()[1]) for bill_id in divs}
+            found.update(int(n) for n in invalid)
+            missing = [n for n in numbers if n not in found]
+            if not missing:
+                break
+        return divs, missing
+
+    def scrape_chamber(self, session, session_code, chamber):
+        """
+        Every bill in the chamber: billsearch.php for the chamber's bill numbers,
+        20 at a time, until two batches in a row have no bills. Unlike
+        sessphp/{s,h}intros.php, it still works after the site rolls over to
+        the next session.
+        """
+        letter = "S" if chamber == "upper" else "H"
+        url = (
+            "https://www.scstatehouse.gov/billsearch.php"
+            f"?billnumbers=%s&session={session_code}&summary=B"
+        )
+        start = FIRST_BILL_NUMBER[chamber]
+        last_batch = None
+        missing = []
+        empty_batches = 0
+        while empty_batches < 2:
+            numbers = range(start, start + 20)
+            start += 20
+            divs, batch_missing = self.scrape_bill_batch(session_code, numbers)
+            missing += batch_missing
+            if not divs:
+                empty_batches += 1
+                continue
+            empty_batches = 0
+            last_batch = numbers
+            for bill_id, div in divs.items():
+                yield from self.scrape_details(
+                    url % bill_id.split()[1], session, chamber, bill_id, div
+                )
+            # bills from a failed batch, or a gap in the numbers
+            for number in missing:
+                yield from self.scrape_details(
+                    url % number, session, chamber, f"{letter} {number}"
+                )
+            missing = []
+        # an outage looks like the end of the list
+        if not last_batch or not self.scrape_bill_batch(session_code, last_batch)[0]:
+            raise ScrapeError(f"billsearch.php stopped returning {letter} bills")
 
     def scrape(self, chamber=None, session=None):
         """
@@ -532,8 +629,7 @@ class SCBillScraper(Scraper):
         :param session:
         """
         self._seen_vote_ids = set()
-        # prefiled bills are listed on both the prefile and intro day pages
-        seen_bill_ids = set()
+        self._vote_reports = {}
 
         # Subject scraping disabled Summer 2020, openstates/issues#77
         # Leaving the remnants of this around since it is very possible that SC will
@@ -541,81 +637,10 @@ class SCBillScraper(Scraper):
         # breaking 75% of the time, and it isn't worth the cost.
         # self.scrape_subjects(session)
 
-        # get bill index
-        chambers = [chamber] if chamber else ["upper", "lower"]
-
-        # Regex used to extract non-archived (actual) bill list page links
-        web_archive_re = re.compile(r"https://web\.archive\.org/web/\d+/(.+)")
-
-        for chamber in chambers:
-            chamber_letter = "s" if chamber == "upper" else "h"
-
-            # Uses helper function to get current session bill index page url,
-            # or archived url in case of past session
-            index_url = get_index_url(session, chamber, chamber_letter)
-            # TODO: Update Web Archive ID values in `get_index_url()` during session transitions
-
-            page = self.get(index_url).text
-            doc = lxml.html.fromstring(page)
-            doc.make_links_absolute(index_url)
-
-            # visit each day and extract bill ids
-            days = doc.xpath("//div/b/a/@href")
-            for day_url in days:
-                # If bill intro links are retrieved from archived page
-                web_archive_match = web_archive_re.match(day_url)
-                if web_archive_match:
-                    # Extract actual page using the regex match object
-                    day_url = web_archive_match.group(1)
-
-                try:
-                    data = self.get(day_url).text
-                except scrapelib.HTTPError:
-                    continue
-
-                doc = lxml.html.fromstring(data)
-                doc.make_links_absolute(day_url)
-
-                for bill_a in doc.xpath("//p/a[1]"):
-                    bill_id = bill_a.text.replace(".", "")
-                    if (
-                        bill_id.lower().startswith(chamber_letter)
-                        and bill_id not in seen_bill_ids
-                    ):
-                        seen_bill_ids.add(bill_id)
-                        yield from self.scrape_details(
-                            bill_a.get("href"), session, chamber, bill_id
-                        )
-
-            prefile_url = (
-                f"https://www.scstatehouse.gov/sessphp/prefil{session[2:4]}.php"
-            )
-            page = self.get(prefile_url).text
-            doc = lxml.html.fromstring(page)
-            doc.make_links_absolute(prefile_url)
-
-            # visit each day and extract bill ids
-            if chamber == "lower":
-                days = doc.xpath('//dd[contains(text(),"House")]/a/@href')
-            else:
-                days = doc.xpath('//dd[contains(text(),"Senate")]/a/@href')
-
-            for day_url in days:
-                try:
-                    data = self.get(day_url).text
-                except scrapelib.HTTPError:
-                    continue
-
-                doc = lxml.html.fromstring(data)
-                doc.make_links_absolute(day_url)
-
-                for bill_a in doc.xpath("//p/a[1]"):
-                    bill_id = bill_a.text.replace(".", "")
-                    if (
-                        bill_id.lower().startswith(chamber_letter)
-                        and bill_id not in seen_bill_ids
-                    ):
-                        seen_bill_ids.add(bill_id)
-                        yield from self.scrape_details(
-                            bill_a.get("href"), session, chamber, bill_id
-                        )
+        session_code = next(
+            s["_scraped_name"].split()[0]
+            for s in self.jurisdiction.legislative_sessions
+            if s["identifier"] == session
+        )
+        for chamber in [chamber] if chamber else ["lower","upper"]:
+            yield from self.scrape_chamber(session, session_code, chamber)
