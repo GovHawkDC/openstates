@@ -264,7 +264,6 @@ def _categorize_action(action):
     related_orgs = []
 
     for pattern, atype in _action_classifiers:
-
         if pattern.findall(action):
             if "referral-committee" in atype:
                 related_orgs = [pattern.sub("", action).strip()]
@@ -513,9 +512,9 @@ class IlBillScraper(SSLRetryMixin, Scraper):
             doc = lxml.html.fromstring(html)
             doc.make_links_absolute(url)
         except scrapelib.HTTPError as e:
-            assert (
-                "500" in e.args[0]
-            ), "Unexpected error when accessing page: {}".format(e)
+            assert "500" in e.args[0], (
+                "Unexpected error when accessing page: {}".format(e)
+            )
             self.warning("500 error for bill page; skipping bill")
             return
 
@@ -632,6 +631,7 @@ class IlBillScraper(SSLRetryMixin, Scraper):
             # Ignore the "Printer-friendly version" link
             # That link is a "latest version" alias for an actual, distinct version
             if name in VERSION_TYPES or "amendment" in name.lower():
+                classification = "amendment" if "amendment" in name.lower() else ""
                 if pdf_only:
                     # eed to visit the version's page, and get PDF link from there
                     # otherwise get a faulty "latest version"/"LV" alias/duplicate
@@ -664,9 +664,16 @@ class IlBillScraper(SSLRetryMixin, Scraper):
                     )
                     # if it's html, extract the pdf link too while we're here.
                     pdf_url = f"{BASE_URL}/documents/legislation/{session_number}/{doctype}/PDF/{version_id}.pdf"
-                    bill.add_version_link(name, pdf_url, media_type="application/pdf")
+                    bill.add_version_link(
+                        name,
+                        pdf_url,
+                        media_type="application/pdf",
+                        classification=classification,
+                    )
 
-                bill.add_version_link(name, url, media_type=mimetype)
+                bill.add_version_link(
+                    name, url, media_type=mimetype, classification=classification
+                )
             elif name in FULLTEXT_DOCUMENT_TYPES:
                 bill.add_document_link(name, url)
             elif "Printer-Friendly" in name or "Printer Friendly" in name:
