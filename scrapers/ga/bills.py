@@ -1,3 +1,4 @@
+import functools
 import re
 import requests
 from collections import defaultdict
@@ -81,6 +82,11 @@ class GABillScraper(Scraper):
         mem = backoff(self.mservice.GetMember, member_id)
         member_cache[member_id] = mem
         return mem
+
+    # a consent calendar is one roll call for dozens of bills
+    @functools.lru_cache(maxsize=64)
+    def get_vote(self, vote_id):
+        return backoff(self.vservice.GetVote, vote_id)
 
     def scrape_subjects(self, session_id):
         """Build a mapping of legislation_id -> [subject names] via the REST API."""
@@ -274,7 +280,7 @@ class GABillScraper(Scraper):
 
             if instrument["Votes"]:
                 listed_votes = [
-                    backoff(self.vservice.GetVote, v["VoteId"])
+                    self.get_vote(v["VoteId"])
                     for v in instrument["Votes"]["VoteListing"]
                 ]
 
@@ -345,7 +351,12 @@ class GABillScraper(Scraper):
                     # captions repeat on a bill and day, the roll call doesn't
                     vote.dedupe_key = f"{bill}#{date}#{identifier}"
 
-                    methods = {"Yea": "yes", "Nay": "no"}
+                    methods = {
+                        "Yea": "yes",
+                        "Nay": "no",
+                        "Excused": "excused",
+                        "NotVoting": "not voting",
+                    }
 
                     # the source counts vacant seats as NotVoting
                     vacant = 0
@@ -360,10 +371,8 @@ class GABillScraper(Scraper):
                             member = self.get_member(whom["Id"])
                             name = "{First} {Last}".format(**dict(member["Name"]))
                             vote.vote(methods.get(how, "other"), name, note=district)
-                    vote.set_count(
-                        "other",
-                        listed_vote["Excused"] + listed_vote["NotVoting"] - vacant,
-                    )
+                    vote.set_count("excused", listed_vote["Excused"])
+                    vote.set_count("not voting", listed_vote["NotVoting"] - vacant)
 
                     yield vote
 

@@ -42,9 +42,9 @@ class OHBillScraper(Scraper):
     def scrape(self, session=None, chambers=None):
         # Bills endpoint can sometimes take a very long time to load
         self.timeout = 300
-        self.headers[
-            "User-Agent"
-        ] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36"
+        self.headers["User-Agent"] = (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36"
+        )
 
         session_url_slug = session
         for i in self.jurisdiction.legislative_sessions:
@@ -170,7 +170,17 @@ class OHBillScraper(Scraper):
                 self.warning(f"Failed to get documents for bill {bill.identifier}")
                 pass
 
-            yield from self.scrape_votes_api(bill, session, api_bill)
+            # A bill that was only introduced and referred has no votes. The
+            # versions can show a committee's vote before the actions do.
+            if (
+                not bill.actions
+                or any(v["version"] != "As Introduced" for v in api_versions_data)
+                or any(
+                    not re.match(r"introduced|referred", a["description"], re.I)
+                    for a in bill.actions
+                )
+            ):
+                yield from self.scrape_votes_api(bill, session, api_bill)
 
             if effective_date_string:
                 effective_date = datetime.datetime.strptime(
@@ -288,6 +298,9 @@ class OHBillScraper(Scraper):
                 voter_full_name = self.legislators[voter]
                 vote.vote("no", voter_full_name)
 
+            vote.add_source(
+                f"https://www.legislature.ohio.gov/legislation/{session}/{api_bill['number']}/votes"
+            )
             vote.add_source(actions_api_url)
 
             yield vote

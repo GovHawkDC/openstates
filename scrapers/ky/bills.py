@@ -10,10 +10,6 @@ from openstates.utils import convert_pdf
 from utils import LXMLMixin
 from utils.media import get_media_type
 
-import pytz
-
-central = pytz.timezone("US/Central")
-
 
 def chamber_abbr(chamber):
     if chamber == "upper":
@@ -43,7 +39,7 @@ class KYBillScraper(Scraper, LXMLMixin):
         ("1st reading", "reading-1"),
         ("2nd reading", "reading-2"),
         ("3rd reading", "reading-3"),
-        ("passed", "passage"),
+        (r"passed \d", "passage"),
         (r"bill passed", "passage"),
         ("line items vetoed", "executive-veto-line-item"),
         ("delivered to secretary of state", "became-law"),
@@ -128,6 +124,7 @@ class KYBillScraper(Scraper, LXMLMixin):
         action_rows = page.xpath(
             '//div[preceding-sibling::a[@id="actions"]][1]/table[1]/tbody/tr'
         )
+        current_chamber = chamber
         for row in action_rows:
             action_date = row.xpath("th[1]/text()")[0].strip()
 
@@ -147,12 +144,17 @@ class KYBillScraper(Scraper, LXMLMixin):
 
             for action_text in action_texts:
                 action_text = action_text.strip()
+                received = re.match(r"received in (House|Senate)", action_text)
+                if received:
+                    current_chamber = (
+                        "lower" if received.group(1) == "House" else "upper"
+                    )
                 if action_text.endswith("House") or action_text.endswith("(H)"):
                     actor = "lower"
                 elif action_text.endswith("Senate") or action_text.endswith("(S)"):
                     actor = "upper"
                 else:
-                    actor = chamber
+                    actor = current_chamber
 
                 classifications = self.classify_action(action_text)
                 bill.add_action(
@@ -223,16 +225,7 @@ class KYBillScraper(Scraper, LXMLMixin):
 
             bill.add_document_link("Fiscal Note", source_url, media_type=mimetype)
 
-        # only grab links in the first table, because proposed amendments have sponsors that are not bill sponsors.
-        for link in page.xpath(
-            "//div[contains(@class,'bill-table')][1]//td/span/a[contains(@href, 'Legislator-Profile')]"
-        ):
-            bill.add_sponsorship(
-                link.text.strip(),
-                classification="primary",
-                entity_type="person",
-                primary=True,
-            )
+        self.parse_sponsors(page, bill)
 
         if page.xpath("//th[contains(text(),'Votes')]"):
             vote_url = page.xpath("//a[contains(text(),'Vote History')]/@href")[0]
@@ -276,6 +269,25 @@ class KYBillScraper(Scraper, LXMLMixin):
             version_count += 1
         return version_count
 
+    def parse_sponsors(self, page, bill):
+        # Grab sponsors from the first bill-table only (excludes proposed amendment sponsors).
+        # The website previously linked sponsor names via <a href="...Legislator-Profile...">,
+        # but now renders them as plain <span> elements. The row is headed "Sponsors",
+        # or "Sponsor" when the bill has only one.
+        xpath = (
+            '//div[contains(@class,"bill-table")][1]'
+            '//tr[th[normalize-space()="Sponsors" or normalize-space()="Sponsor"]]/td/span'
+        )
+        for span in page.xpath(xpath):
+            name = span.text_content().strip().rstrip(",").strip()
+            if name:
+                bill.add_sponsorship(
+                    name,
+                    classification="primary",
+                    entity_type="person",
+                    primary=True,
+                )
+
     def parse_proposed_amendments(self, page, bill):
         # div.bill-table with an H4 "Proposed Amendments", all a's in the first TD of the first TR
         # that point to a path including "recorddocuments"
@@ -304,9 +316,14 @@ class KYBillScraper(Scraper, LXMLMixin):
         os.remove(filename)
 
         vote_date = 0
+        vote_chamber = chamber
         voters = defaultdict(list)
         for x in range(len(pdflines)):
             line = pdflines[x]
+            if line.strip() == "House of Representatives":
+                vote_chamber = "lower"
+            elif line.strip() == "COMMONWEALTH OF KENTUCKY SENATE":
+                vote_chamber = "upper"
             if re.search(r"(\d+/\d+/\d+)", line):
                 initial_date = line.strip()
             if ("AM" in line) or ("PM" in line):
@@ -320,7 +337,7 @@ class KYBillScraper(Scraper, LXMLMixin):
                             time = "".join(time)
                         dt = initial_date + " " + time
                         dt = datetime.strptime(dt, "%m/%d/%Y %I:%M:%S%p")
-                        vote_date = central.localize(dt)
+                        vote_date = self._TZ.localize(dt)
                         vote_date = vote_date.isoformat()
                         # In rare case that no motion is provided
                         if len(motion) < 1:
@@ -393,7 +410,7 @@ class KYBillScraper(Scraper, LXMLMixin):
                     passed = False
 
                 ve = VoteEvent(
-                    chamber=chamber,
+                    chamber=vote_chamber,
                     start_date=vote_date,
                     motion_text=motion,
                     result="pass" if passed else "fail",

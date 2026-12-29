@@ -5,10 +5,15 @@ from spatula import (
     HtmlPage,
     XPath,
 )
+from openstates.exceptions import EmptyScrape
 from openstates.scrape import VoteEvent, Scraper
+from openstates.utils import convert_pdf
+import os
 import re
 import pytz
+import requests
 import datetime as dt
+from collections import Counter, defaultdict
 
 
 class VoteTotalMismatch(Exception):
@@ -26,17 +31,28 @@ class MAVoteScraper(Scraper):
             ),
             None,
         )
-        yield from HouseJournalDirectory(session=session, speaker=speaker).do_scrape(
-            scraper=self
-        )
-        yield from SenateJournalDirectory(session=session).do_scrape(scraper=self)
+        found = False
+        for directory in (
+            HouseJournalDirectory(session=session, speaker=speaker),
+            SenateJournalDirectory(session=session, scraper=self),
+        ):
+            for vote in directory.do_scrape(scraper=self):
+                found = found or bool(vote)
+                yield vote
+        if not found:
+            # a new session goes weeks without a roll call
+            raise EmptyScrape(f"No roll calls posted yet for the {session}")
+
+
+def journal_directory(chamber, session):
+    # Without a number this page lists whichever session the site calls current
+    number = re.match(r"\d+", session).group()
+    return URL(f"https://malegislature.gov/Journal/{chamber}/{number}", verify=False)
 
 
 class HouseJournalDirectory(HtmlPage):
-    source = URL("https://malegislature.gov/Journal/House/", verify=False)
-
     def __init__(self, source=None, session=None, speaker=None):
-        super().__init__(source=source or self.source)
+        super().__init__(source=source or journal_directory("House", session))
         self.session = session
         self.speaker = speaker
 
@@ -56,64 +72,68 @@ class HouseJournalDirectory(HtmlPage):
 
 
 class SenateJournalDirectory(HtmlListPage):
-    source = URL("https://malegislature.gov/Journal/Senate", verify=False)
-    votes_list = []
-
-    def __init__(self, source=None, session=None):
-        super().__init__(source=source or self.source)
+    def __init__(self, source=None, session=None, scraper=None):
+        super().__init__(source=source or journal_directory("Senate", session))
         self.session = session
+        self.scraper = scraper
 
     def process_page(self):
         # Find all link to each month
-        month_links = XPath("//a[@aria-controls='journalList']/@href").match(self.root)
+        month_links = XPath(
+            "//a[@aria-controls='journalList']/@href", min_items=0
+        ).match(self.root)
         for month_link in month_links:
             yield SenateJournalMonth(
                 source=URL(month_link, verify=False),
-                votes_list=self.votes_list,
                 session=self.session,
+                scraper=self.scraper,
             )
 
 
 class SenateJournalMonth(HtmlListPage):
-    def __init__(self, source, votes_list, session=None):
+    def __init__(self, source, session=None, scraper=None):
         super().__init__(source=source)
-        self.votes_list = votes_list
         self.session = session
+        self.scraper = scraper
 
     def process_page(self):
-        journal_pdf_links = XPath("//tr/td/a/@href").match(self.root)
+        journal_pdf_links = XPath("//tr/td/a/@href", min_items=0).match(self.root)
         for journal_pdf_link in journal_pdf_links:
-            # if journal_pdf_link in (
-            #     "https://malegislature.gov/Journal/Senate/193/806/sj03302023_1100AM.pdf",
-            #     "https://malegislature.gov/Journal/Senate/193/768/sj03232023_0100PM.pdf",
-            # ):
             yield SenateJournal(
                 source=URL(journal_pdf_link, verify=False),
-                votes_list=self.votes_list,
                 session=self.session,
+                scraper=self.scraper,
             )
 
 
 class SenateJournal(PdfPage):
-    motion_and_vote_total = r"((?P<rawmotion>.{900}))\(yeas\s*(?P<firstyeatotal>\d+)\s*(?:-|to)\s*nays.(?P<firstnaytotal>\d+)\)"
-    vote_id = r"\[Yeas\.?.and.Nays\.?.No\.?.(?P<votenumber>\d+)\]"
-    vote_section = r"YEAS(?P<yealines>.*?)(?P<secondyeatotal>\d+)\.(?P<extrayealines>.*?)NAYS(?P<naylines>.*?)(?P<secondnaytotal>\d+)(?:(?P<extranaylines>.{0,30}?)ABSENT OR NOT VOTING(?P<nvlines>.*?)(?P<secondnvtotal>\d+))?"
+    tally = r"\(yeas\s*(?P<firstyeatotal>\d+)\s*(?:-|to)?\s*[Nn]ays?.(?P<firstnaytotal>\d+)\)"
+    vote_id = r"\[Yeas\.?.and.Nays\.?.(?:No\.?.)?(?P<votenumber>\d+)\]"
+    vote_section = r"YEAS(?P<yealines>.*?)(?P<secondyeatotal>\d+)\.(?P<extrayealines>.*?)NAYS(?P<naylines>.*?)(?P<secondnaytotal>\d+)\.(?:(?P<extranaylines>.{0,30}?)ABSENT OR NOT VOTING(?P<nvlines>.*?)(?P<secondnvtotal>\d+))?"
 
-    motion_and_vote_total_re = re.compile(motion_and_vote_total, re.DOTALL)
     vote_id_re = re.compile(vote_id, re.DOTALL)
-    vote_section_re = re.compile(vote_section, re.DOTALL)
 
     total_vote_re = re.compile(
-        f"{motion_and_vote_total}.*?{vote_id}.*?{vote_section}", re.DOTALL
+        f"(?P<rawmotion>.*?){tally}.*?{vote_id}.*?{vote_section}", re.DOTALL
     )
 
     not_name_re = re.compile(r"^(\d|UNCORRECTED|Joint Rules|\.)")
 
-    precise_motion = r"question on\s+(.+)\s+was determined"
+    # The leading .* skips to the last "question on", so the motion can't
+    # start in an earlier vote's text.
+    precise_motion = r".*question\s+on\s+(.+?)\s+was\s+determined"
     precise_motion_re = re.compile(precise_motion, re.DOTALL)
 
-    bill_id = r"(House|Senate),\s+No\.\s+(\d+)"
+    # The matter being considered is named in parentheses, e.g. "(House, No.
+    # 5175),--" or "(see House, No. 5531)"; other mentions are amendment text.
+    bill_id = r"\([^()]*?(House|Senate),\s+No\.\s+(\d+)"
     bill_id_re = re.compile(bill_id, re.DOTALL)
+
+    # Second line of a roll call PDF, e.g.
+    # "S.3072 -- Question on adoption of the amendment 59"
+    roll_call_title_re = re.compile(
+        r"^([HS])\.(\d+)\s+--\s+Question on\s+(.+)$", re.MULTILINE
+    )
 
     motion_classification = {
         r"passing.+engross": "passage",
@@ -126,13 +146,12 @@ class SenateJournal(PdfPage):
 
     text = None
     journal_date = None
-    bill_id = None
     vote_date = None
 
-    def __init__(self, source, votes_list, session=None):
+    def __init__(self, source, session=None, scraper=None):
         super().__init__(source=source)
-        self.votes_list = votes_list
         self.session = session
+        self.scraper = scraper
 
     def process_date(self):
         # Find the match
@@ -156,70 +175,57 @@ class SenateJournal(PdfPage):
         # Remove special characters that look like the - character
         self.text = self.text.replace("–", "-").replace("−", "-").replace("—", "-")
 
-        # Search for each of the three components of the larger regex separately.
-        votes_mt = self.motion_and_vote_total_re.findall(self.text)
-        votes_s = self.vote_section_re.findall(self.text)
-        votes_id = self.vote_id_re.findall(self.text)
-        # Check to make sure they all found the same number of matches
-        # If they disagree on number of matches, the scraper will not get
-        # the data correctly so emit a warning and skip this pdf.
-        if not (len(votes_mt) == len(votes_s) == len(votes_id)):
-            self.logger.warning(
-                f"\nCould not accurately parse votes for "
-                f"{self.source.url}\n"
-                f"len(votes_mt):{len(votes_mt)}\n"
-                f"len(votes_s):{len(votes_s)}\n"
-                f"len(votes_id):{len(votes_id)}\n"
-            )
-        else:
-            # Run full regex search.
-            vote_matches = self.total_vote_re.finditer(self.text)
-            votes_data_list = []
+        self.title_bills = {}
+        votes = []
+        ids = list(self.vote_id_re.finditer(self.text))
+        for i, vote_id in enumerate(ids):
+            # The motion and tally come just before a roll call's number, and
+            # its names end before the next one's.
+            start = max(ids[i - 1].end() if i else 0, vote_id.start() - 950)
+            end = ids[i + 1].start() if i + 1 < len(ids) else len(self.text)
+            v_match = self.total_vote_re.match(self.text, start, end)
+            if v_match:
+                votes.append(self.parse_match(v_match, i))
+            else:
+                self.logger.warning(
+                    f"Could not parse roll call {vote_id.group('votenumber')} "
+                    f"in {self.source.url}"
+                )
+        self.match_redraft_bills(votes)
+        yield from votes
 
-            i = 0
-            for v_match in vote_matches:
-                vote = self.parse_match(v_match, i)
-                votes_data_list.append(vote)
-                i += 1
-                yield vote
+    def match_redraft_bills(self, votes):
+        # Roll calls on a Senate redraft are titled with it (S.4 for the House
+        # budget, S.2722 for H 4206), and the last bill the journal names can
+        # come from amendment text or a matter taken up mid-debate. Give the
+        # roll calls titled with the same redraft the bill most of them have.
+        groups = defaultdict(list)
+        for vote in votes:
+            if vote and self.title_bills.get(vote.identifier, "")[:1] == "S":
+                groups[self.title_bills[vote.identifier]].append(vote)
+        for group in groups.values():
+            bill_id, count = Counter(v.bill_identifier for v in group).most_common(1)[0]
+            if count * 2 <= len(group):
+                continue
+            for vote in group:
+                if vote.bill_identifier != bill_id:
+                    self.logger.info(
+                        f"Roll call {vote.identifier} moved from "
+                        f"{vote.bill_identifier} to {bill_id}, as most roll calls "
+                        f"on {self.title_bills[vote.identifier]} in {self.source.url}"
+                    )
+                    vote.set_bill(
+                        bill_id, chamber="lower" if bill_id[0] == "H" else "upper"
+                    )
 
     def parse_match(self, match, index):
-        bill_id = self.get_bill_id(index)
+        bill_id = self.get_bill_id(match, index)
         if not bill_id:
             self.logger.warning(
                 f"No valid bill id found preceding vote lines in {self.source.url}"
             )
             return {}
 
-        # TODO: to get bill_id, it needs to treat each vote separately
-        #  and be able to search backwards in the text for most proximal
-        #  bill_id format match (regex or another approach may be needed)
-
-        # You can ignore the current code that attempts to get a bill_id match, as its
-        # about to be deprecated by the below described solution.
-
-        """
-        The reason why it can't just grab it in the current solution is you would have to go
-        far back enough into the prior paragraphs to be able to find the bill_id, but not
-        too far back because then it prevents matches on other votes when vote lines are
-        positioned too close together in the PDF. This is easier to do for the motion text
-        than the bill_id
-
-        That is why the motion_and_vote_total regex pattern defined at the top of this class
-        gets 900 characters preceding each instance of "(yeas ## - nays ##)". It needs to go
-        far back enough to get the motion text found in between "question on" and "was determined",
-        but I have had to find a sweet spot where it gets the motion text without preventing matches
-        on proximally preceding votes.
-
-        Here's the solution for getting the bill_ids which I'm currently working on:
-
-        I have a helper function that uses the raw_motion_text essentially as an indexing point to divide
-        via a split() of the `self.text` on that substring, and then use a regex that gets the last
-        instance of a bill_id format in the `self.text`, i.e. bill_id_match = re.findall(pattern, text)[-1]
-
-        This should get us the accurate data because the last bill_id occurrence in the text before
-        the vote lines is the bill that is being voted upon, in every case I have found.
-        """
         raw_motion_text = match.group("rawmotion")
 
         motion_text = self.precise_motion_re.search(raw_motion_text)
@@ -230,20 +236,40 @@ class SenateJournal(PdfPage):
                 f"No valid motion text found preceding vote lines in {self.source}"
             )
             return
-        single_line_motion = motion_text.replace("\n", " ")
+        normalized_motion = motion_text.replace("\n", " ").capitalize()
 
-        normalized_motion = single_line_motion.capitalize()
+        # The journal never numbers amendments, so take the motion from the
+        # roll call PDF's title when it has one. Its bill is the one voted on,
+        # except that Senate Ways and Means redrafts (e.g. S.3072 for H 5316)
+        # are titled with the redraft, so only a House bill there replaces the
+        # journal's.
+        session_number = re.match(r"\d+", self.session).group()
+        roll_call_url = (
+            f"https://malegislature.gov/RollCall/{session_number}/"
+            f"SenateRollCall{match.group('votenumber')}.pdf"
+        )
+        title = self.get_roll_call_title(roll_call_url)
+        if title:
+            title_bill_id, title_motion = title
+            self.title_bills[match.group("votenumber")] = title_bill_id
+            normalized_motion = title_motion[0].upper() + title_motion[1:]
+            if title_bill_id != bill_id and title_bill_id[0] == "H":
+                self.logger.info(
+                    f"Roll call {match.group('votenumber')} is on {title_bill_id}, "
+                    f"not {bill_id} as parsed from {self.source.url}"
+                )
+                bill_id = title_bill_id
 
         vote_classification = None
         for pattern, classification in self.motion_classification.items():
-            if re.compile(pattern).search(single_line_motion):
+            if re.compile(pattern).search(normalized_motion.lower()):
                 vote_classification = classification
                 break
 
         if not vote_classification:
             self.logger.warning(
                 f"""
-                No vote_classification from {single_line_motion}" in journal at {self.source.url}
+                No vote_classification from {normalized_motion}" in journal at {self.source.url}
                 """
             )
 
@@ -334,7 +360,8 @@ class SenateJournal(PdfPage):
         for name in nay_voters:
             vote_event.no(name)
 
-        vote_event.add_source(self.source.url)
+        vote_event.add_source(roll_call_url, note="Vote record pdf")
+        vote_event.add_source(self.source.url, note="Senate journal pdf")
 
         return vote_event
 
@@ -342,27 +369,46 @@ class SenateJournal(PdfPage):
     def find_names(self, text):
         text = [x.strip().rstrip(" -") for x in text.split("\n")]
         text = [x for x in text if x != ""]
-        # ",-" marks page headers like "Brewster,-- land."
+        # A page's margin notes also have commas, but nothing or a dash after
+        # them: "Woburn/Burlington,", "Brewster,-- land."
         names = [
             x
             for x in text
-            if not self.not_name_re.match(x) and "," in x and ",-" not in x
+            if not self.not_name_re.match(x)
+            and re.search(r",\s*\w", x)
+            and ",-" not in x
         ]
 
         return names
 
-    def get_bill_id(self, index):
-        pre_vote_sections = self.text.split("(yeas")[:-1]
-        relevant_section = pre_vote_sections[index]
-        bill_id_match = re.findall(self.bill_id_re, relevant_section)
-        if bill_id_match:
-            chamber, number = bill_id_match[-1]
-            self.bill_id = f"{chamber[0]} {number}"
-        if not self.bill_id:
+    def get_bill_id(self, match, index):
+        # The bill voted on is the last one named before this vote's tally.
+        bill_id_matches = self.bill_id_re.findall(self.text, 0, match.end("rawmotion"))
+        if not bill_id_matches:
             self.logger.warning(
                 f"No preceding bill id for vote {index + 1} in {self.source.url}"
             )
-        return self.bill_id
+            return None
+        chamber, number = bill_id_matches[-1]
+        return f"{chamber[0]} {number}"
+
+    def get_roll_call_title(self, url):
+        """Returns the (bill id, motion) in a roll call PDF's title, or None."""
+        try:
+            filename, _ = self.scraper.urlretrieve(url)
+        except requests.exceptions.RequestException as e:
+            self.logger.warning(f"Could not fetch roll call {url}: {e}")
+            return None
+        try:
+            text = convert_pdf(filename, "text-nolayout").decode("utf-8")
+        finally:
+            os.remove(filename)
+        title = self.roll_call_title_re.search(text)
+        if not title:
+            self.logger.warning(f"No bill and motion in roll call {url}")
+            return None
+        chamber, number, motion = title.groups()
+        return f"{chamber} {number}", motion.strip()
 
 
 class HouseVoteRecordParser:
@@ -457,6 +503,17 @@ class HouseVoteRecordParser:
             )
         return warning
 
+    def classification(self):
+        motion = self.motion.lower()
+        if re.search(r"adoption of .*amendment", motion):
+            return "amendment"
+        if "shall item" in motion:
+            # an item veto, e.g. H. 4240 "Shall item 7004-3036 ... stand"
+            return "veto-override"
+        if "of the chair stand" in motion:
+            return []
+        return "passage"
+
     def createVoteEvent(self):
         vote_passed = self.total_yea > self.total_nay
 
@@ -477,7 +534,7 @@ class HouseVoteRecordParser:
             motion_text=self.motion,
             bill=bill_id,
             result="pass" if vote_passed else "fail",
-            classification="passage",
+            classification=self.classification(),
             bill_chamber=bill_chamber,
         )
 

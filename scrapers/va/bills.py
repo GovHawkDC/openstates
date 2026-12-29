@@ -21,7 +21,6 @@ class VaBillScraper(Scraper):
     base_url: str = "https://lis.virginia.gov"
     session_code: str = ""
     categorizer = Categorizer()
-    verify = False
 
     chamber_map = {
         "S": "upper",
@@ -254,25 +253,6 @@ class VaBillScraper(Scraper):
                     on_duplicate="ignore",
                 )
 
-            # Some versions (commonly ones that never got a generated PDF,
-            # e.g. still-prefiled bills) have no PDFFile/HTMLFile at all --
-            # getlegislationtextbyidasync only returns their text inline as
-            # DraftText, which isn't a URL we can hand off. The old
-            # legacylis.virginia.gov site still serves a rendered HTML page
-            # of that same text, so fall back to it rather than dropping
-            # the version entirely.
-            if not row["PDFFile"] and not row["HTMLFile"] and row.get("DraftText"):
-                legacy_url = (
-                    "https://legacylis.virginia.gov/cgi-bin/legp604.exe?"
-                    f"{self.session_code[2:]}+ful+{bill.identifier}"
-                )
-                bill.add_version_link(
-                    row["Description"],
-                    legacy_url,
-                    media_type="text/html",
-                    on_duplicate="ignore",
-                )
-
             if row["ImpactFile"]:
                 for impact in row["ImpactFile"]:
                     # map 241HB9F122 => HB9F122
@@ -436,20 +416,22 @@ class VaBillScraper(Scraper):
                 else:
                     v.result = "fail"
 
-                # Vote detail urls like vote-details/{identifier}/{session}/{batch number}
-                # https://lis.virginia.gov/vote-details/HB88/20251/H1003V0001
-                # or
-                # vote-details/{identifier}/{session}/{vote ID}
-                # https://lis.virginia.gov/vote-details/HB1549/20251/SV565
-                if "BatchNumber" in row:
-                    vote_identifier_url_part = row["BatchNumber"]
+                # The site links each roll call as
+                # vote-details/{identifier}/{session}/{VoteNumber}, e.g.
+                # https://lis.virginia.gov/vote-details/HB246/20261/H08001V2611397
+                # BatchNumber is null on current LIS data, and a page without a
+                # vote number shows the bill's first roll call instead.
+                vote_number = row.get("VoteNumber") or row.get("BatchNumber")
+                if vote_number:
+                    v.add_source(
+                        f"https://lis.virginia.gov/vote-details/"
+                        f"{bill.identifier}/{self.session_code}/{vote_number}"
+                    )
                 else:
-                    vote_identifier_url_part = row["VoteID"]
-                v.add_source(
-                    f"https://lis.virginia.gov/vote-details/"
-                    f"{bill.identifier}/"
-                    f"{self.session_code}/{vote_identifier_url_part}"
-                )
+                    v.add_source(
+                        f"https://lis.virginia.gov/bill-details/"
+                        f"{self.session_code}/{bill.identifier}"
+                    )
                 vote_ids_processed.add(row["VoteID"])
                 yield v
             else:

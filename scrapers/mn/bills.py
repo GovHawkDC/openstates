@@ -21,7 +21,7 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 # Base URL for the details of a given bill.
 BILL_DETAIL_URL_BASE = "https://www.revisor.mn.gov/bills/"
-BILL_DETAIL_URL = "https://www.revisor.mn.gov/bills/bill.php" "?b=%s&f=%s&ssn=0&y=%s"
+BILL_DETAIL_URL = "https://www.revisor.mn.gov/bills/bill.php?b=%s&f=%s&ssn=0&y=%s"
 
 # The versions of a bill use a different base URL.
 VERSION_URL_BASE = "https://www.revisor.mn.gov/bills/"
@@ -386,7 +386,7 @@ class MNBillScraper(SSLRetryMixin, Scraper, LXMLMixin):
             )
             long_desc_page = self.lxmlize(long_desc_url, verify=False)
             long_desc_text = self.get_node(
-                long_desc_page, "//h1/" "following-sibling::p/text()"
+                long_desc_page, "//h1/following-sibling::p/text()"
             )
             if long_desc_text is not None:
                 bill_title = long_desc_text.strip()
@@ -835,6 +835,12 @@ class MNBillScraper(SSLRetryMixin, Scraper, LXMLMixin):
     def get_journal_pdf(self, url):
         return self.get(url).content
 
+    @functools.cache
+    def get_journal_page(self, number, session):
+        return self.get(
+            f"https://www.senate.mn/api/journal/gotopage?page={number}&ls={session}"
+        ).json()
+
     def extract_vote_from_action(self, bill, action, chamber, action_row, pages):
         """
         Gets vote data.  For the Senate, we can only get yes and no
@@ -874,8 +880,7 @@ class MNBillScraper(SSLRetryMixin, Scraper, LXMLMixin):
                 vote_url_qs = urllib.parse.parse_qs(vote_url_obj.query)
                 session = vote_url_qs["session"][0].replace("ls", "")
                 number = re.sub("[^0-9]", "", vote_url_qs["number"][0])
-                vote_pdf_api = f"https://www.senate.mn/api/journal/gotopage?page={number}&ls={session}"
-                vote_pdf_res = self.get(vote_pdf_api).json()
+                vote_pdf_res = self.get_journal_page(number, session)
                 page_number = vote_pdf_res["internal_page"]
                 filename = vote_pdf_res["filename"]
                 biennium = vote_pdf_res["fileBiennium"]

@@ -60,8 +60,7 @@ class LABillScraper(Scraper, LXMLMixin):
 
     def _get_bill_abbreviations(self, session_id):
         page = self.lxmlize(
-            "https://www.legis.la.gov/legis/BillSearch.aspx?"
-            "sid={}".format(session_id)
+            "https://www.legis.la.gov/legis/BillSearch.aspx?sid={}".format(session_id)
         )
 
         if page.xpath("//span[contains(@id,'PageContent_labelNoBills')]"):
@@ -245,7 +244,7 @@ class LABillScraper(Scraper, LXMLMixin):
                 continue
 
             if line in ("YEAS", "NAYS", "ABSENT"):
-                vote_type = {"YEAS": "yes", "NAYS": "no", "ABSENT": "other"}[line]
+                vote_type = {"YEAS": "yes", "NAYS": "no", "ABSENT": "absent"}[line]
             elif line in ("Total", "--"):
                 vote_type = None
             elif vote_type:
@@ -254,15 +253,15 @@ class LABillScraper(Scraper, LXMLMixin):
                     d["yes"].append(line)
                 elif vote_type == "no":
                     d["no"].append(line)
-                elif vote_type == "other":
-                    d["other"].append(line)
+                elif vote_type == "absent":
+                    d["absent"].append(line)
 
         yes_count = len(d["yes"])
         no_count = len(d["no"])
-        other_count = len(d["other"])
+        absent_count = len(d["absent"])
         # The PDFs oddly don't say whether a vote passed or failed.
         # Hopefully passage just requires yes_votes > not_yes_votes
-        if yes_count > (no_count + other_count):
+        if yes_count > (no_count + absent_count):
             passed = True
         else:
             passed = False
@@ -277,7 +276,7 @@ class LABillScraper(Scraper, LXMLMixin):
         )
         vote.set_count("yes", yes_count)
         vote.set_count("no", no_count)
-        vote.set_count("other", other_count)
+        vote.set_count("absent", absent_count)
         for key, values in d.items():
             for item in values:
                 vote.vote(key, item)
@@ -310,15 +309,39 @@ class LABillScraper(Scraper, LXMLMixin):
             author_links = sbp("Authors")
         authors = [re.sub(r" \(primary\)$", "", x.text) for x in author_links]
 
-        try:
-            digests = sbp("Digests")
-        except IndexError:
-            digests = []
+        # Most digest and text version names come from fixed sets with no
+        # commas, so the menu has them as the subpages do; anything else (e.g.
+        # "Digest of CCRHB1 1 2, Proposed") falls back to the subpage
+        digests = menu_links("Digests")
+        if not digests or not all(
+            re.match(
+                r"(Digest of [A-Z]+\d+ (Original|Engrossed|Reengrossed"
+                r"|Re-Reengrossed|Enrolled|Act ?\d*)"
+                r"|(Resume|Senate Green Sheet) Digest for [A-Z]+\d+"
+                r"|Summary of (Senate|House) Amendments to [A-Z]+\d+"
+                r"|House Committee Redigest of [A-Z]+\d+)( \[\d+\])?$",
+                a.text or "",
+            )
+            for a in digests
+        ):
+            try:
+                digests = sbp("Digests")
+            except IndexError:
+                digests = []
 
-        try:
-            versions = sbp("Text")
-        except IndexError:
-            versions = []
+        versions = menu_links("Text")
+        if not versions or not all(
+            re.match(
+                r"[A-Z]+\d+ (Original|Engrossed|Reengrossed|Re-Reengrossed"
+                r"|Enrolled|Act ?\d*)$",
+                a.text or "",
+            )
+            for a in versions
+        ):
+            try:
+                versions = sbp("Text")
+            except IndexError:
+                versions = []
 
         try:
             amendments = sbp("Amendments")

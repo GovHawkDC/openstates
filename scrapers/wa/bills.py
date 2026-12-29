@@ -154,7 +154,6 @@ class WABillScraper(Scraper, LXMLMixin):
 
     def _load_documents(self, chamber):
         chamber = {"lower": "House", "upper": "Senate"}[chamber]
-        self.documents = {}
 
         document_types = ["Amendments", "Bill Reports", "Digests"]
         for doctype in document_types:
@@ -253,6 +252,7 @@ class WABillScraper(Scraper, LXMLMixin):
         self.biennium = "%s-%s" % (session[0:4], session[7:9])
         self._bill_id_list = self.get_prefiles(chamber, session, year)
 
+        self.documents = {}
         for chamber in chambers:
             self.scrape_chamber(chamber, session)
 
@@ -670,6 +670,10 @@ class WABillScraper(Scraper, LXMLMixin):
             vote.set_count("yes", yes_count)
             vote.set_count("no", no_count)
             vote.set_count("other", other_count)
+            vote.add_source(
+                "https://app.leg.wa.gov/bi/RollCallsOnABill/RollCall"
+                f"?biennium={self.biennium}&billNumber={bill_num}&initiative=False"
+            )
             vote.add_source(url)
             for sv in xpath(rc, "wa:Votes/wa:Vote"):
                 name = xpath(sv, "string(wa:Name)")

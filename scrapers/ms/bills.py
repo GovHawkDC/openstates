@@ -68,7 +68,10 @@ class MSBillScraper(Scraper):
         root = lxml.etree.fromstring(bill_dir_page.content)
         for mr in root.xpath("//LASTACTION/MSRGROUP"):
             bill_id = mr.xpath("string(MEASURE)").replace(" ", "")
-            if bill_id[0] == "S":
+            # "JR 201" doesn't say which chamber it is from, its author link does
+            if bill_id[0] == "S" or (
+                bill_id[0] == "J" and "Senate_authors" in mr.xpath("string(AUTHORLINK)")
+            ):
                 chamber = "upper"
             else:
                 chamber = "lower"
@@ -362,6 +365,7 @@ class MSBillScraper(Scraper):
         "Failed to Concur": ("Failed To Concur", False),
         "Passed As Amended": ("Passage as Amended", True),
         "Adopted As Amended": ("Passage as Amended", True),
+        "Amendment Failed": ("Amendment", False),
         "Appointment Confirmed": ("Appointment Confirmation", True),
         "Appointment Not Confirmed": ("Appointment Confirmation", False),
         "Committee Substitute Adopted": ("Adopt Committee Substitute", True),

@@ -1,6 +1,7 @@
 from openstates.scrape import Scraper, Bill, VoteEvent
 
 from .actions import categorize_actions
+import re
 import scrapelib
 import dateutil
 import pytz
@@ -20,6 +21,21 @@ class MTBillScraper(Scraper):
     }
 
     bill_types = {"B": "bill", "J": "joint resolution", "R": "resolution", "C": "bill"}
+
+    # A draft has no document until its text has gone through review, so one
+    # that only has these statuses would be a 404.
+    unwritten_draft_statuses = {
+        "(LC) Drafter Assigned",
+        "(LC) Draft On Hold",
+        "(LC) Draft Taken Off Hold",
+        "(LC) Draft Died in Process",
+        "(LC) Draft Canceled",
+    }
+
+    # Most amendment PDFs are the whole bill with the amendment inserted. Only the
+    # "condensed" ones and HB 2's per-section ones (HB0002.002.001.A.023_...) are
+    # limited to the amended parts.
+    amendment_only_re = re.compile(r"final-condensed|\.\d{3}\.[A-Z]\.\d{3}_")
 
     # legislator and action lookup tables for populating votes
     legislators_by_id = {}
@@ -239,7 +255,11 @@ class MTBillScraper(Scraper):
                     self.scrape_fiscal_note(
                         bill, row["billType"]["code"], row["billNumber"]
                     )
-            self.scrape_lc_versions(bill, row["draft"]["draftNumber"])
+            if not is_draft or any(
+                status["billStatusCode"]["name"] not in self.unwritten_draft_statuses
+                for status in row["draft"]["billStatuses"]
+            ):
+                self.scrape_lc_versions(bill, row["draft"]["draftNumber"])
 
             if row["sponsorId"]:
                 for legislator in self.legislators:
@@ -484,10 +504,16 @@ class MTBillScraper(Scraper):
             # we could POST to https://api.legmt.gov/docs/v1/documents/shortPdfUrl?documentId=2710 and get back a better
             # GET url, but is that worth 5x the requests?
             for doc_row in page:
+                classification = ""
+                if endpoint == "Amendments" and self.amendment_only_re.search(
+                    doc_row["fileName"]
+                ):
+                    classification = "amendment"
                 doc_url = f"https://api.legmt.gov/docs/v1/documents/getContent?documentId={str(doc_row['id'])}"
                 bill.add_version_link(
                     doc_row["fileName"],
                     doc_url,
+                    classification=classification,
                     media_type="application/pdf",
                     on_duplicate="ignore",
                 )
@@ -516,16 +542,18 @@ class MTBillScraper(Scraper):
         yield from self.scrape_votes_page(
             f"https://api.legmt.gov/bills/v1/votes/findByBillId?billId={bill_id}",
             bill,
+            bill_id,
         )
 
     def scrape_committee_votes(self, bill: Bill, bill_id: str):
         yield from self.scrape_votes_page(
             f"https://api.legmt.gov/committees/v1/executiveActions/findByBillId?billId={bill_id}",
             bill,
+            bill_id,
         )
 
     # this scrapes both regular and committee votes, which have slightly different json
-    def scrape_votes_page(self, vote_url: str, bill: Bill):
+    def scrape_votes_page(self, vote_url: str, bill: Bill, bill_id: str):
         try:
             page = self.get(vote_url).json()
         except scrapelib.HTTPError:
@@ -664,7 +692,12 @@ class MTBillScraper(Scraper):
 
             for count_key in counts.keys():
                 vote.set_count(count_key.lower(), counts[count_key])
-            vote.add_source(bill.sources[0]["url"])
+            # the Vote History app matches voteId against floor vote and
+            # executive action (committee vote) ids alike
+            vote.add_source(
+                f"https://votes.legmt.gov/#/vote-history/{bill_id}"
+                f"?voteId={row['id']}&autoScroll=false"
+            )
 
             for v in row["legislatorVotes"]:
                 leg_id = (

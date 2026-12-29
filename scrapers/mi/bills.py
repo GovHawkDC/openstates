@@ -4,6 +4,7 @@ import lxml.html
 import scrapelib
 import collections
 import functools
+import zlib
 from datetime import date
 from utils.media import get_media_type
 
@@ -245,13 +246,18 @@ class MIBillScraper(Scraper):
                     )
 
                 # Parse and validate vote results
-                results = self.parse_roll_call(
-                    vote_url, rc_num, bill.legislative_session
-                )
+                try:
+                    results = self.parse_roll_call(
+                        vote_url, rc_num, bill.legislative_session
+                    )
+                except scrapelib.HTTPError:
+                    self.warning(f"Could not fetch journal {vote_url}")
+                    results, vote_url = {}, None
 
                 if results == {}:
-                    # the bill page links a journal without this roll call (a
-                    # site error), so keep the action text's counts, no voters
+                    # the bill page links a journal without this roll call, or
+                    # one that isn't published (yet, or under that date), so
+                    # keep the action text's counts, no voters
                     counts = {
                         option: int(count.group(1))
                         for option in ("yeas", "nays", "excused", "not voting")
@@ -270,7 +276,7 @@ class MIBillScraper(Scraper):
                         vote.set_count(
                             {"yeas": "yes", "nays": "no"}.get(option, option), value
                         )
-                    vote.add_source(vote_url)
+                    vote.add_source(vote_url or bill.sources[0]["url"])
                     yield vote
                 elif results is not None:
                     vote_passed = len(results["yes"]) > len(results["no"])
@@ -352,20 +358,15 @@ class MIBillScraper(Scraper):
         objectname = f"{year}-{journal_prefix}-{date_formatted}-{journal_num}"
         return f"{base_url}/documents/{legislative_session}/Journal/{chamber}/htm/{objectname}.htm"
 
-    # A journal holds a whole day's roll calls, so consecutive bills and
-    # votes keep asking for the same few; keep the recent ones
-    @functools.lru_cache(maxsize=64)
+    # A journal holds a whole day's roll calls, and bills far apart in the
+    # list point back to the same journal, so keep every journal fetched,
+    # compressed (about 10x smaller)
+    @functools.cache
     def get_journal(self, url):
-        return self.get(url, headers=self.headers, verify=False).content
+        return zlib.compress(self.get(url, headers=self.headers, verify=False).content)
 
     def parse_roll_call(self, url, rc_num, session):
-        try:
-            content = self.get_journal(url)
-        except scrapelib.HTTPError:
-            self.warning(
-                f"Could not fetch roll call document at {url}, unable to extract vote"
-            )
-            return
+        content = zlib.decompress(self.get_journal(url))
         # journals are UTF-8 but don't say so in the response headers, so parse
         # the bytes and let lxml use the charset the document itself declares
         vote_doc = lxml.html.fromstring(content)
