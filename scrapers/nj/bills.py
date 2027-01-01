@@ -17,7 +17,6 @@ TIMEZONE = pytz.timezone("US/Eastern")
 
 
 class NJBillScraper(Scraper, MDBMixin):
-
     _bill_types = {
         "": "bill",
         "R": "resolution",
@@ -261,6 +260,19 @@ class NJBillScraper(Scraper, MDBMixin):
 
         return (act_str, None)
 
+    @staticmethod
+    def split_codification(text):
+        """'2C:35-10f, 24:6I-48.6 and 2C:35-10g' -> one cite each; ranges
+        ('56:9-20 to 56:9-26') and 'Note to ...' stay whole; words with no
+        statute number ('TEMPORARY & EXECUTED', 'APPROPRIATION') are skipped."""
+        text = re.sub(r"\bet al\.?\s*$", "", text.strip(), flags=re.IGNORECASE)
+        cites = []
+        for part in re.split(r",|&|\band\b", text):
+            part = " ".join(part.split())
+            if re.search(r"\d+[A-Za-z]*:\d", part):
+                cites.append(part)
+        return cites
+
     def scrape(self, session=None):
         year_abr = ((int(session) - 209) * 2) + 2000
         self._init_mdb(year_abr)
@@ -301,6 +313,17 @@ class NJBillScraper(Scraper, MDBMixin):
                     legislative_session=session,
                     relation_type="companion",
                 )
+
+            # Statutes an enacted law affects, e.g. "48:7-28 and 48:7-29",
+            # "56:9-20 to 56:9-26", "Note to 52:27J-3", "... et al". The whole
+            # text goes in extras, because an "et al" list is partial.
+            codification = (rec.get("Codification") or "").strip()
+            if codification:
+                bill.extras["codification"] = codification
+                for cite in self.split_codification(codification):
+                    bill.add_citation(
+                        "New Jersey Statutes", cite, citation_type="final"
+                    )
 
             # TODO: last session info is in there too
             bill_dict[bill_id] = bill
@@ -381,6 +404,60 @@ class NJBillScraper(Scraper, MDBMixin):
             else:
                 bill.add_document_link(doc_name, htm_url)
 
+        # Actions
+        bill_action_csv = self.to_csv("BILLHIST.TXT")
+        actor_map = {"A": "lower", "G": "executive", "S": "upper"}
+
+        for rec in bill_action_csv:
+            bill_type = rec["BillType"].strip()
+            bill_number = int(rec["BillNumber"])
+            bill_id = bill_type + str(bill_number)
+            if bill_id not in bill_dict:
+                self.warning("unknown bill %s in action database" % bill_id)
+                continue
+            bill = bill_dict[bill_id]
+            action = rec["Action"]
+            date = rec["DateAction"]
+            date = dateutil.parser.parse(date)
+            actor = actor_map[rec["House"]]
+            comment = rec["Comment"]
+            action, atype = self.categorize_action(action, bill_id)
+            if comment:
+                action += " " + comment
+            bill.add_action(
+                action,
+                date=TIMEZONE.localize(date),
+                classification=atype,
+                chamber=actor,
+            )
+
+            source_url = (
+                f"https://www.njleg.state.nj.us/bill-search/{year_abr}/{bill_id}"
+            )
+            bill.add_source(source_url)
+
+        # Subjects
+        subject_csv = self.to_csv("BILLSUBJ.TXT")
+        for rec in subject_csv:
+            bill_id = rec["BillType"].strip() + str(int(rec["BillNumber"]))
+            if bill_id not in bill_dict:
+                self.warning("unknown bill %s in subject database" % bill_id)
+                continue
+            bill = bill_dict.get(bill_id)
+            if bill:
+                bill.subject.append(rec["SubjectKey"])
+            else:
+                self.warning("invalid bill id in BillSubj: %s" % bill_id)
+
+        # save all bills at the end
+        for bill in bill_dict.values():
+            # add sources
+            bill.add_source("https://pub.njleg.state.nj.us/leg-databases/")
+            yield bill
+
+        yield from self.scrape_votes(year_abr, bill_dict)
+
+    def scrape_votes(self, year_abr, bill_dict):
         # Votes
         next_year = int(year_abr) + 1
         vote_info_list = [
@@ -517,54 +594,3 @@ class NJBillScraper(Scraper, MDBMixin):
 
             vote.add_source("https://www.njleg.state.nj.us/downloads.asp")
             yield vote
-
-        # Actions
-        bill_action_csv = self.to_csv("BILLHIST.TXT")
-        actor_map = {"A": "lower", "G": "executive", "S": "upper"}
-
-        for rec in bill_action_csv:
-            bill_type = rec["BillType"].strip()
-            bill_number = int(rec["BillNumber"])
-            bill_id = bill_type + str(bill_number)
-            if bill_id not in bill_dict:
-                self.warning("unknown bill %s in action database" % bill_id)
-                continue
-            bill = bill_dict[bill_id]
-            action = rec["Action"]
-            date = rec["DateAction"]
-            date = dateutil.parser.parse(date)
-            actor = actor_map[rec["House"]]
-            comment = rec["Comment"]
-            action, atype = self.categorize_action(action, bill_id)
-            if comment:
-                action += " " + comment
-            bill.add_action(
-                action,
-                date=TIMEZONE.localize(date),
-                classification=atype,
-                chamber=actor,
-            )
-
-            source_url = (
-                f"https://www.njleg.state.nj.us/bill-search/{year_abr}/{bill_id}"
-            )
-            bill.add_source(source_url)
-
-        # Subjects
-        subject_csv = self.to_csv("BILLSUBJ.TXT")
-        for rec in subject_csv:
-            bill_id = rec["BillType"].strip() + str(int(rec["BillNumber"]))
-            if bill_id not in bill_dict:
-                self.warning("unknown bill %s in subject database" % bill_id)
-                continue
-            bill = bill_dict.get(bill_id)
-            if bill:
-                bill.subject.append(rec["SubjectKey"])
-            else:
-                self.warning("invalid bill id in BillSubj: %s" % bill_id)
-
-        # save all bills at the end
-        for bill in bill_dict.values():
-            # add sources
-            bill.add_source("https://pub.njleg.state.nj.us/leg-databases/")
-            yield bill
